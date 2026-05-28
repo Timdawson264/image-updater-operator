@@ -1,11 +1,11 @@
 #!/usr/bin/python3
 
+import traceback
 from kubernetes import client, config, watch
 from kubernetes.leaderelection import leaderelection
 from kubernetes.leaderelection.resourcelock.configmaplock import ConfigMapLock
 from kubernetes.leaderelection import electionconfig
 
-from docker_registry_client import DockerRegistryClient
 from pprint import pprint
 from urllib.parse import urlparse
 import sys
@@ -26,12 +26,13 @@ annotations_status = 'image-updater.k8s.tdawson.co.nz/status'
 annotations_period = 'image-updater.k8s.tdawson.co.nz/period'
 
 scheduler = sched.scheduler(time.time, time.sleep)
+image_map = dict() #map of gen_key -> desired latest image version 
 
 #key is gen_key output - used to find entry in schedular
 #watched_resources = dict()
 
 def die():
-    print("DIE() Unhandeled exception", file=sys.stderr)
+    logging.error( "DIE()" )
     _thread.interrupt_main()
     time.sleep(5)
     os._exit(1)
@@ -52,8 +53,7 @@ def find_in_sched( obj ):
 def remove_from_sched( obj ):
     evt = find_in_sched( obj )
     if evt:
-        print( "REMOVED Schedualed evt" )
-        pprint(evt)
+        logging.debug("REMOVED Schedualed evt", json.dumps(evt) ) 
         scheduler.cancel(evt)
 
 #TODO: replace this with a request to the api
@@ -76,17 +76,21 @@ def get_container_watch_refs( input ):
     containers = input.spec.template.spec.containers
 
     #If this is not the first run, so we get the orignal image string
-    if annotations_wref in input.metadata.annotations:
+    try:
         a_images = input.metadata.annotations[annotations_wref]
-        return json.loads( a_images )
-    else:
-        images = dict()
-        for cont in containers:
-            if  "sha256" in cont.image:
-                logging.warning(f"Container {cont.name} in deployment {input.metadata.name} already using sha256 image-ref, You may need to manually set the watch-ref annotation")
-                continue
-            images[cont.name] = cont.image
-        return images
+        j = json.loads( a_images )
+        return j
+    except Exception as e:
+        logging.error( "Faild to get watchref", traceback.format_exc(e) )
+
+    #Try get the images from the container spec.
+    images = dict()
+    for cont in containers:
+        if  "sha256" in cont.image:
+            logging.warning(f"Container {cont.name} in deployment {input.metadata.name} already using sha256 image-ref, You may need to manually set the watch-ref annotation")
+            continue
+        images[cont.name] = cont.image
+    return images
 
 def get_container_images( deploy ):
     containers = deploy.spec.template.spec.containers
@@ -99,7 +103,7 @@ def get_container_images( deploy ):
 def check_image_update( client, deploy ):
     deploy_name = deploy.metadata.name
     deploy_ns = deploy.metadata.namespace
-    print( f"Checking {deploy_ns}/{deploy_name} for image updates" )
+    logging.debug(  f"Checking {deploy_ns}/{deploy_name} for image updates"  ) 
 
     watch_images = get_container_watch_refs(deploy)
     current_images = get_container_images( deploy )
@@ -130,8 +134,6 @@ def check_image_update( client, deploy ):
 
 
 def set_watch_ref_annotation( client, deploy ):
-    if annotations_wref in deploy.metadata.annotations:
-        return
 
     cont_images = json.dumps(  get_container_watch_refs( deploy ) )
     deploy_name = deploy.metadata.name
@@ -177,35 +179,41 @@ def set_update_status_annotation( client, deploy ):
             field_validation="Strict"
         )
 
-def get_status_annotation( deploy ):
-    raw_annotation = deploy.metadata.annotations[ annotations_status ]
-    return json.loads( raw_annotation  )
 
 def get_check_period( deploy ):
-    if annotations_period in deploy.metadata.annotations:
-        return int( deploy.metadata.annotations[ annotations_period ] )
-    else:
-        return DEFAULT_PERIOD
+    try:
+        if annotations_period in deploy.metadata.annotations:
+            return int( deploy.metadata.annotations[ annotations_period ] )
+    except Exception as e:
+        logging.error( "failed to get period", traceback.format_exc(e))
+
+    return DEFAULT_PERIOD
 
 def get_last_check( deploy ):
 
     if annotations_status in deploy.metadata.annotations:
         raw_annotation = deploy.metadata.annotations[ annotations_status ] 
-        #pprint( raw_annotation )
-        j = json.loads( raw_annotation  )
-        last = int( j[ "last-checked" ] )
-        return last
-    
+        try:
+            j = json.loads( raw_annotation  )
+            last = int( j[ "last-checked" ] )
+            return last
+        except Exception as e:
+            logging.error( "Status Annotation Failed", traceback.format_exc(e))
+        
     return 0
 
 def get_and_reconsile( **args ):
+    assert( "name" in args )
+    assert( "namespace" in args )
+    assert( "kind" in args )
 
     logging.info( f"Scheduled update ts: {time.time()} {args}")
 
     if args["kind"] == "Deployment":
         #TODO: Catch exections from removed objeccts
+
         obj = client.AppsV1Api().read_namespaced_deployment( args["name"], args["namespace"] )
-        if annotation_enable in obj.metadata.annotations and obj.metadata.annotations[annotation_enable].lower() == "true":
+        if annotation_enable_chk(obj):
             set_update_status_annotation( client, obj )
             check_image_update( client, obj )
             period = get_check_period( obj )
@@ -217,17 +225,24 @@ def get_and_reconsile( **args ):
                 "key": gen_key( obj )
             }
 
+            #Recursive addition to schedular loop.
             scheduler.enter( period , 5, get_and_reconsile, (), kwargs=args )
 
     
 def reconsile_add(obj):
     #this has no side effects
     set_watch_ref_annotation( client, obj )
+    args = { 
+        "kind": obj.kind,
+        "namespace": obj.metadata.namespace,
+        "name": obj.metadata.name,
+        "key": gen_key( obj )
+    }
 
     last = get_last_check( obj )
     now = int(time.time())
     period = get_check_period( obj )
-    logging.info( f"time until update: { period - (now-last) }" ) 
+    logging.info( f"{gen_key( obj )}: time until update: { period - (now-last) }" ) 
 
     if (now - last) >  period:
         #update status, aka last check time first, this means that any following update events contain the new time.
@@ -236,12 +251,6 @@ def reconsile_add(obj):
     else:
         period = period - (now-last)
 
-    args = { 
-        "kind": obj.kind,
-        "namespace": obj.metadata.namespace,
-        "name": obj.metadata.name,
-        "key": gen_key( obj )
-    }
 
     scheduler.enter( period , 5, get_and_reconsile, (), kwargs=args )
 
@@ -258,28 +267,28 @@ def dump_monitored_obj():
 #when we add more watches https://engineering.bitnami.com/articles/kubernetes-async-watches.html
 def start_controller():
     logging.info("Contoller started")
-    #HACK: This task just readds its self to the queue to stop the schedular getting empty
-    def dummy():
-        dump_monitored_obj()
-        scheduler.enter( 1800, 10, dummy  )
-    dummy()
-    #Handle the sched ending
+
+    #Lambda to run in another thread.
     def sched_runner():
         try:
-            scheduler.run()
-        finally:
-           die()
+            scheduler.run(blocking=True)
+            logging.error( "scheduler exited" )
+        except Exception as e:
+            logging.error( "scheduler Failed", traceback.format_exc(e))
 
     try:
+        #Start schedualr thread.
         sched_thread = threading.Thread(target=sched_runner, daemon=True)
         sched_thread.start()
-        api_client = client.AppsV1Api()
 
+
+        api_client = client.AppsV1Api()
         w = watch.Watch()
         for event in w.stream(api_client.list_deployment_for_all_namespaces):
             logging.info("Event: %s %s %s" % (event['type'], event['object'].kind, event['object'].metadata.name))
             d = event['object']
             key = gen_key( event['object'] )
+
 
             if annotation_enable_chk(d) and event['type'] == "ADDED":
                 reconsile_add( d )
@@ -292,6 +301,8 @@ def start_controller():
                 remove_from_sched( d )
 
         logging.info("Watch ended")
+    except Exception as e:
+        logging.error( "Uncaught Exception: ", traceback.format_exc(e) )
     finally:
         die()
 
@@ -305,14 +316,13 @@ def main():
     # --namespace = check only this namespace - also we should be running in this names - leader election...
     # --in-cluster = use svc account and in cluster env config.
 
-    #Use Service Account
-    #config.load_incluster_config()
     config.load_config()
+    # coordination_api = client.CoordinationV1Api()
 
     # Leader election
     candidate_id = uuid.uuid4()
-    lock_namespace = "image-updater-operator" #TODO: fix this - maybe arg/maybe api call (configmap/current svc acount ns)
-    lock_name = "image-updater-operator-leader" #Could also be from a configmap/arg
+    lock_namespace = "image-updater-operator" #TODO: get from ENV
+    lock_name = "image-updater-operator-leader" 
 
     leader = electionconfig.Config(ConfigMapLock(lock_name, lock_namespace, candidate_id), lease_duration=60,
                                renew_deadline=45, retry_period=30, onstarted_leading=start_controller,
@@ -323,7 +333,7 @@ def main():
     #start_controller()
     leaderelection.LeaderElection(leader).run()
 
-
+    
 
 if __name__ == '__main__':
     main()
