@@ -69,7 +69,6 @@ class LeaseLock:
                 record.acquire_time = record_time( spec.acquire_time )
             if spec.renew_time:
                 record.renew_time = record_time( spec.renew_time )
-            record.leader_transitions = spec.lease_transitions or 0
         return True, record
 
     def create( self, name, namespace, election_record ):
@@ -98,12 +97,17 @@ class LeaseLock:
             logging.info( f"Failed to update leader lease: {e.status} {e.reason}" )
             return False
 
+    #The library's LeaderElectionRecord has no leader_transitions, so count them here like the Go client does:
+    #+1 when an existing Lease (renew_time set) changes holder, including a takeover after release().
     def fill_spec( self, spec, record ):
+        if spec.renew_time is not None and spec.holder_identity != record.holder_identity:
+            spec.lease_transitions = ( spec.lease_transitions or 0 ) + 1
+        elif spec.lease_transitions is None:
+            spec.lease_transitions = 0
         spec.holder_identity = record.holder_identity
         spec.lease_duration_seconds = int( record.lease_duration )
         spec.acquire_time = lease_time( record.acquire_time )
         spec.renew_time = lease_time( record.renew_time )
-        spec.lease_transitions = record.leader_transitions
         return spec
 
     #Clear the holder if it is still us. Safe to call from any thread, more than once, or as a follower.
