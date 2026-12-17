@@ -1,6 +1,5 @@
 #!/usr/bin/python3
 
-import traceback
 from kubernetes import client, config, watch
 from kubernetes.leaderelection import leaderelection
 from kubernetes.leaderelection.resourcelock.configmaplock import ConfigMapLock
@@ -53,7 +52,7 @@ def find_in_sched( obj ):
 def remove_from_sched( obj ):
     evt = find_in_sched( obj )
     if evt:
-        logging.debug("REMOVED Schedualed evt", json.dumps(evt) ) 
+        logging.debug( f"REMOVED Schedualed evt {evt.kwargs}" )
         scheduler.cancel(evt)
 
 #TODO: replace this with a request to the api
@@ -76,12 +75,16 @@ def get_container_watch_refs( input ):
     containers = input.spec.template.spec.containers
 
     #If this is not the first run, so we get the orignal image string
-    try:
-        a_images = input.metadata.annotations[annotations_wref]
-        j = json.loads( a_images )
-        return j
-    except Exception as e:
-        logging.error( "Faild to get watchref", traceback.format_exc(e) )
+    #A missing or empty annotation means "derive from the container spec".
+    a_images = (input.metadata.annotations or {}).get( annotations_wref )
+    if a_images:
+        try:
+            j = json.loads( a_images )
+            if isinstance( j, dict ):
+                return j
+            logging.error( f"{gen_key( input )}: watch-ref annotation is not a JSON object, ignoring it" )
+        except Exception:
+            logging.exception( f"{gen_key( input )}: failed to parse watch-ref annotation, ignoring it" )
 
     #Try get the images from the container spec.
     images = dict()
@@ -110,6 +113,9 @@ def check_image_update( client, deploy ):
     new_images = dict()
 
     for cont,watch_img in watch_images.items():
+        if cont not in current_images:
+            logging.warning( f"{deploy_ns}/{deploy_name}: watch-ref names container {cont} which does not exist, skipping" )
+            continue
         #check the current digest for the watch ref
         digest = get_ref_digest( watch_img )
         cur_img = current_images[cont]
@@ -180,27 +186,48 @@ def set_update_status_annotation( client, deploy ):
         )
 
 
+def get_annotations( deploy ):
+    return deploy.metadata.annotations or {}
+
 def get_check_period( deploy ):
-    try:
-        if annotations_period in deploy.metadata.annotations:
-            return int( deploy.metadata.annotations[ annotations_period ] )
-    except Exception as e:
-        logging.error( "failed to get period", traceback.format_exc(e))
+    raw = get_annotations( deploy ).get( annotations_period )
+    if raw:
+        try:
+            return int( raw )
+        except Exception:
+            logging.exception( f"{gen_key( deploy )}: failed to parse period annotation {raw!r}, using default" )
 
     return DEFAULT_PERIOD
 
 def get_last_check( deploy ):
-
-    if annotations_status in deploy.metadata.annotations:
-        raw_annotation = deploy.metadata.annotations[ annotations_status ] 
+    #A missing, empty or partial status annotation just means "never checked".
+    raw_annotation = get_annotations( deploy ).get( annotations_status )
+    if raw_annotation:
         try:
-            j = json.loads( raw_annotation  )
-            last = int( j[ "last-checked" ] )
-            return last
-        except Exception as e:
-            logging.error( "Status Annotation Failed", traceback.format_exc(e))
-        
+            j = json.loads( raw_annotation )
+            if isinstance( j, dict ) and "last-checked" in j:
+                return int( j[ "last-checked" ] )
+        except Exception:
+            logging.exception( f"{gen_key( deploy )}: failed to parse status annotation {raw_annotation!r}" )
+
     return 0
+
+def sched_args( obj ):
+    return {
+        "kind": obj.kind,
+        "namespace": obj.metadata.namespace,
+        "name": obj.metadata.name,
+        "key": gen_key( obj )
+    }
+
+def update_and_check( obj ):
+    #update status, aka last check time first, this means that any following update events contain the new time.
+    #A failure here (registry down, bad ref, API error) must not stop the object being rescheduled.
+    try:
+        set_update_status_annotation( client, obj )
+        check_image_update( client, obj )
+    except Exception:
+        logging.exception( f"{gen_key( obj )}: image update check failed" )
 
 def get_and_reconsile( **args ):
     assert( "name" in args )
@@ -210,34 +237,28 @@ def get_and_reconsile( **args ):
     logging.info( f"Scheduled update ts: {time.time()} {args}")
 
     if args["kind"] == "Deployment":
-        #TODO: Catch exections from removed objeccts
+        try:
+            obj = client.AppsV1Api().read_namespaced_deployment( args["name"], args["namespace"] )
+        except client.exceptions.ApiException as e:
+            if e.status == 404:
+                logging.info( f"{args['key']}: deployment gone, no longer watching" )
+                return
+            logging.exception( f"{args['key']}: failed to read deployment, retrying later" )
+            scheduler.enter( DEFAULT_PERIOD, 5, get_and_reconsile, (), kwargs=args )
+            return
 
-        obj = client.AppsV1Api().read_namespaced_deployment( args["name"], args["namespace"] )
         if annotation_enable_chk(obj):
-            set_update_status_annotation( client, obj )
-            check_image_update( client, obj )
-            period = get_check_period( obj )
-
-            args = { 
-                "kind": obj.kind,
-                "namespace": obj.metadata.namespace,
-                "name": obj.metadata.name,
-                "key": gen_key( obj )
-            }
-
+            update_and_check( obj )
             #Recursive addition to schedular loop.
-            scheduler.enter( period , 5, get_and_reconsile, (), kwargs=args )
+            scheduler.enter( get_check_period( obj ), 5, get_and_reconsile, (), kwargs=sched_args( obj ) )
 
     
 def reconsile_add(obj):
+    #Drop any existing entry so a re-list after a watch restart does not double-schedule.
+    remove_from_sched( obj )
+
     #this has no side effects
     set_watch_ref_annotation( client, obj )
-    args = { 
-        "kind": obj.kind,
-        "namespace": obj.metadata.namespace,
-        "name": obj.metadata.name,
-        "key": gen_key( obj )
-    }
 
     last = get_last_check( obj )
     now = int(time.time())
@@ -245,17 +266,14 @@ def reconsile_add(obj):
     logging.info( f"{gen_key( obj )}: time until update: { period - (now-last) }" ) 
 
     if (now - last) >  period:
-        #update status, aka last check time first, this means that any following update events contain the new time.
-        set_update_status_annotation( client, obj )
-        check_image_update( client, obj )
+        update_and_check( obj )
     else:
         period = period - (now-last)
 
-
-    scheduler.enter( period , 5, get_and_reconsile, (), kwargs=args )
+    scheduler.enter( period , 5, get_and_reconsile, (), kwargs=sched_args( obj ) )
 
 def annotation_enable_chk(d):
-    return annotation_enable in d.metadata.annotations and d.metadata.annotations[annotation_enable].lower() == "true"
+    return get_annotations( d ).get( annotation_enable, "" ).lower() == "true"
 
 def dump_monitored_obj():
     objs = list( filter(lambda d: "key" in d.kwargs, scheduler.queue) ) 
@@ -269,12 +287,15 @@ def start_controller():
     logging.info("Contoller started")
 
     #Lambda to run in another thread.
+    #scheduler.run() returns as soon as the queue is empty (it is empty at start-up, before the
+    #watch has added anything), so keep re-running it. A failing job is logged, not fatal.
     def sched_runner():
-        try:
-            scheduler.run(blocking=True)
-            logging.error( "scheduler exited" )
-        except Exception as e:
-            logging.error( "scheduler Failed", traceback.format_exc(e))
+        while True:
+            try:
+                scheduler.run(blocking=True)
+            except Exception:
+                logging.exception( "scheduled job failed" )
+            time.sleep(1)
 
     try:
         #Start schedualr thread.
@@ -291,7 +312,11 @@ def start_controller():
 
 
             if annotation_enable_chk(d) and event['type'] == "ADDED":
-                reconsile_add( d )
+                #One bad deployment must not take the whole operator down.
+                try:
+                    reconsile_add( d )
+                except Exception:
+                    logging.exception( f"{key}: reconcile failed" )
 
             #Check if the Annotation was removed, attempt to remove from sched if not enabled.
             if not annotation_enable_chk(d) and event['type'] == "MODIFIED":
@@ -301,8 +326,8 @@ def start_controller():
                 remove_from_sched( d )
 
         logging.info("Watch ended")
-    except Exception as e:
-        logging.error( "Uncaught Exception: ", traceback.format_exc(e) )
+    except Exception:
+        logging.exception( "Uncaught Exception" )
     finally:
         die()
 
