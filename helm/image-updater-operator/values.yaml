@@ -34,13 +34,14 @@ securityContext: {}
   # runAsUser: 1000
 
 
+# Python + the kubernetes client OOMs at 64Mi within seconds of starting; request = limit so it isn't evicted first.
 resources:
   limits:
     cpu: 100m
-    memory: 64Mi
+    memory: 128Mi
   requests:
     cpu: 50m
-    memory: 32Mi
+    memory: 128Mi
 
 nodeSelector: {}
 
