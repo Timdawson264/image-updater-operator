@@ -2,11 +2,12 @@
 
 from kubernetes import client, config, watch
 from kubernetes.leaderelection import leaderelection
-from kubernetes.leaderelection.resourcelock.configmaplock import ConfigMapLock
+from kubernetes.leaderelection.leaderelectionrecord import LeaderElectionRecord
 from kubernetes.leaderelection import electionconfig
 
 from pprint import pprint
 from urllib.parse import urlparse
+from datetime import datetime, timezone
 import sys
 import subprocess
 import json
@@ -15,10 +16,15 @@ import sched
 import time
 import threading
 import logging
-import os, _thread
+import signal
+import socket
+import os
 
 OP_NAME = "image-updater-operator"
 DEFAULT_PERIOD = int( 3600 )
+LOCK_NAMESPACE = "image-updater-operator" #TODO: get from ENV
+LOCK_NAME = "image-updater-operator-leader"
+LOCK_REQUEST_TIMEOUT = 10 #seconds, so a hung API call cannot stall election or shutdown
 annotation_enable = 'image-updater.k8s.tdawson.co.nz/enable'
 annotations_wref = 'image-updater.k8s.tdawson.co.nz/watch-ref'
 annotations_status = 'image-updater.k8s.tdawson.co.nz/status'
@@ -30,11 +36,125 @@ image_map = dict() #map of gen_key -> desired latest image version
 #key is gen_key output - used to find entry in schedular
 #watched_resources = dict()
 
+#Leader-election lock on a coordination.k8s.io/v1 Lease.
+#Same get/create/update contract as the library's ConfigMapLock (the py3-kubernetes package in
+#the image may predate the library's own LeaseLock), plus release() so a standby can take over
+#on its next retry instead of waiting out the lease when we exit.
+class LeaseLock:
+    def __init__( self, name, namespace, identity ):
+        self.api = client.CoordinationV1Api()
+        self.name = name
+        self.namespace = namespace
+        self.identity = str( identity )
+        self.lease = None
+        #Set by release(): no further create/update, so a renew cannot re-take the lease.
+        self.releasing = threading.Event()
+
+    #Returns (True, record) when the lease exists, otherwise (False, ApiException).
+    def get( self, name, namespace ):
+        try:
+            self.lease = self.api.read_namespaced_lease( name, namespace, _request_timeout=LOCK_REQUEST_TIMEOUT )
+        except client.exceptions.ApiException as e:
+            return False, e
+
+        record = LeaderElectionRecord( None, None, None, None )
+        spec = self.lease.spec
+        if spec:
+            record.holder_identity = spec.holder_identity or None
+            if spec.lease_duration_seconds:
+                record.lease_duration = str( spec.lease_duration_seconds )
+            if spec.acquire_time:
+                record.acquire_time = record_time( spec.acquire_time )
+            if spec.renew_time:
+                record.renew_time = record_time( spec.renew_time )
+            record.leader_transitions = spec.lease_transitions or 0
+        return True, record
+
+    def create( self, name, namespace, election_record ):
+        if self.releasing.is_set():
+            return False
+        body = client.V1Lease(
+            metadata=client.V1ObjectMeta( name=name ),
+            spec=self.fill_spec( client.V1LeaseSpec(), election_record )
+        )
+        try:
+            self.lease = self.api.create_namespaced_lease( namespace, body, _request_timeout=LOCK_REQUEST_TIMEOUT )
+            return True
+        except client.exceptions.ApiException as e:
+            logging.info( f"Failed to create leader lease: {e.status} {e.reason}" )
+            return False
+
+    #Replaces the lease read by the last get(); its resourceVersion makes this fail on a concurrent change.
+    def update( self, name, namespace, updated_record ):
+        if self.releasing.is_set() or self.lease is None:
+            return False
+        self.lease.spec = self.fill_spec( self.lease.spec or client.V1LeaseSpec(), updated_record )
+        try:
+            self.lease = self.api.replace_namespaced_lease( name, namespace, self.lease, _request_timeout=LOCK_REQUEST_TIMEOUT )
+            return True
+        except client.exceptions.ApiException as e:
+            logging.info( f"Failed to update leader lease: {e.status} {e.reason}" )
+            return False
+
+    def fill_spec( self, spec, record ):
+        spec.holder_identity = record.holder_identity
+        spec.lease_duration_seconds = int( record.lease_duration )
+        spec.acquire_time = lease_time( record.acquire_time )
+        spec.renew_time = lease_time( record.renew_time )
+        spec.lease_transitions = record.leader_transitions
+        return spec
+
+    #Clear the holder if it is still us. Safe to call from any thread, more than once, or as a follower.
+    def release( self ):
+        self.releasing.set()
+        for _ in range( 3 ):
+            try:
+                lease = self.api.read_namespaced_lease( self.name, self.namespace, _request_timeout=LOCK_REQUEST_TIMEOUT )
+                if lease.spec is None or lease.spec.holder_identity != self.identity:
+                    logging.info( "Not holding the leader lease, nothing to release" )
+                    return
+                lease.spec.holder_identity = None
+                lease.spec.lease_duration_seconds = 1
+                self.api.replace_namespaced_lease( self.name, self.namespace, lease, _request_timeout=LOCK_REQUEST_TIMEOUT )
+                logging.info( "Released leader lease" )
+                return
+            except client.exceptions.ApiException as e:
+                if e.status == 409: #lease changed under us (an in-flight renew), re-read and retry
+                    continue
+                logging.exception( "Failed to release leader lease" )
+                return
+            except Exception:
+                logging.exception( "Failed to release leader lease" )
+                return
+        logging.error( "Gave up releasing leader lease after repeated conflicts" )
+
+#Election records hold str(naive local datetime) (see leaderelection.py); a Lease holds UTC MicroTime.
+def lease_time( record_str ):
+    t = datetime.fromisoformat( record_str )
+    if t.tzinfo is None:
+        t = t.astimezone()
+    t = t.astimezone( timezone.utc )
+    #isoformat() drops the fraction when it is 0, which the API server's MicroTime parser rejects.
+    if t.microsecond == 0:
+        t = t.replace( microsecond=1 )
+    return t
+
+def record_time( lease_dt ):
+    return str( lease_dt.astimezone().replace( tzinfo=None ) )
+
+leader_lock = None
+
+#Exit the process, handing the leader lease back first.
+#os._exit, not sys.exit: this is called from threads, where sys.exit only ends the thread.
+def release_and_exit( code ):
+    if leader_lock is not None:
+        leader_lock.release()
+    logging.shutdown()
+    os._exit( code )
+
 def die():
     logging.error( "DIE()" )
-    _thread.interrupt_main()
-    time.sleep(5)
-    os._exit(1)
+    release_and_exit( 1 )
 
 def gen_key( input ):
         return  "key_" + input.kind + "_"+ input.metadata.namespace + "_" + input.metadata.name
@@ -350,7 +470,13 @@ def start_controller():
 
 def stop_controller():
     logging.warning("No longer the leader")
-    os._exit(1)
+    #Usually the lease is already lost and this is a no-op, but leading also stops when
+    #start_controller raises, and then we still hold it.
+    release_and_exit(1)
+
+def on_signal( signum, frame ):
+    logging.warning( f"Received {signal.Signals( signum ).name}, shutting down" )
+    release_and_exit(0)
 
 def main():
     #TODO: add some arg parseing 
@@ -358,24 +484,25 @@ def main():
     # --namespace = check only this namespace - also we should be running in this names - leader election...
     # --in-cluster = use svc account and in cluster env config.
 
+    global leader_lock
+
     config.load_config()
-    # coordination_api = client.CoordinationV1Api()
 
-    # Leader election
-    candidate_id = uuid.uuid4()
-    lock_namespace = "image-updater-operator" #TODO: get from ENV
-    lock_name = "image-updater-operator-leader" 
+    # Leader election on a coordination.k8s.io Lease. The hostname (pod name) makes the holder readable
+    # in `kubectl get lease`; the uuid keeps it unique across restarts of the same pod.
+    candidate_id = f"{socket.gethostname()}_{uuid.uuid4()}"
+    leader_lock = LeaseLock(LOCK_NAME, LOCK_NAMESPACE, candidate_id)
 
-    leader = electionconfig.Config(ConfigMapLock(lock_name, lock_namespace, candidate_id), lease_duration=60,
+    # Pod deletion sends SIGTERM (tini forwards it); hand the lease back instead of dying with it.
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+
+    leader = electionconfig.Config(leader_lock, lease_duration=60,
                                renew_deadline=45, retry_period=30, onstarted_leading=start_controller,
                                onstopped_leading=stop_controller)
 
-
-
-    #start_controller()
     leaderelection.LeaderElection(leader).run()
 
-    
 
 if __name__ == '__main__':
     main()
