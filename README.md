@@ -22,6 +22,11 @@ image-updater.k8s.tdawson.co.nz/watch-ref: {
     }
 ```
 
+The map does not have to name every container. Any container it leaves out (including `watch-ref: "{}"`)
+is watched using the image from its container spec, and names that match no container are ignored with a warning.
+A container whose spec image is already pinned to an `@sha256:` digest cannot be filled in this way: give it an
+explicit entry in the map, or it is skipped.
+
 ### TODO:
 
 - Add helm chart to deploy, with service account + role bindings

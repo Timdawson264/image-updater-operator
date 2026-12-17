@@ -68,30 +68,47 @@ def get_ref_digest( image_str ):
 
 
 
+#Parses the watch-ref annotation. Missing, empty, invalid or non-object -> {}.
+def parse_watch_ref_annotation( input ):
+    a_images = (input.metadata.annotations or {}).get( annotations_wref )
+    if not a_images:
+        return {}
+    try:
+        j = json.loads( a_images )
+        if isinstance( j, dict ):
+            return j
+        logging.error( f"{gen_key( input )}: watch-ref annotation is not a JSON object, ignoring it" )
+    except Exception:
+        logging.exception( f"{gen_key( input )}: failed to parse watch-ref annotation, ignoring it" )
+    return {}
+
 #Returns a dict of all containers: images from the supplied deplyment/daemonset.
 #image returned is the desired ref to watch - aka the original refs.
+#The annotation wins for the containers it names; any container it does not name
+#(e.g. watch-ref: "{}", or a sidecar added later) is filled in from the container spec.
 def get_container_watch_refs( input ):
-    
+    key = gen_key( input )
     containers = input.spec.template.spec.containers
+    cont_names = { cont.name for cont in containers }
 
-    #If this is not the first run, so we get the orignal image string
-    #A missing or empty annotation means "derive from the container spec".
-    a_images = (input.metadata.annotations or {}).get( annotations_wref )
-    if a_images:
-        try:
-            j = json.loads( a_images )
-            if isinstance( j, dict ):
-                return j
-            logging.error( f"{gen_key( input )}: watch-ref annotation is not a JSON object, ignoring it" )
-        except Exception:
-            logging.exception( f"{gen_key( input )}: failed to parse watch-ref annotation, ignoring it" )
-
-    #Try get the images from the container spec.
     images = dict()
+    for name, ref in parse_watch_ref_annotation( input ).items():
+        if name not in cont_names:
+            logging.warning( f"{key}: watch-ref names container {name} which does not exist, skipping" )
+            continue
+        if not isinstance( ref, str ) or not ref:
+            logging.warning( f"{key}: watch-ref for container {name} is not a non-empty string ({ref!r}), using the container spec" )
+            continue
+        images[name] = ref
+
+    #Fill in anything the annotation did not cover from the container spec.
     for cont in containers:
-        if  "sha256" in cont.image:
+        if cont.name in images:
+            continue
+        if "sha256" in cont.image:
             logging.warning(f"Container {cont.name} in deployment {input.metadata.name} already using sha256 image-ref, You may need to manually set the watch-ref annotation")
             continue
+        logging.info( f"{key}: no watch-ref for container {cont.name}, using {cont.image} from the container spec" )
         images[cont.name] = cont.image
     return images
 
