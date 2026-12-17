@@ -47,3 +47,10 @@ nodeSelector: {}
 tolerations: []
 
 affinity: {}
+
+leaderElection:
+  # Namespace of the leader-election Lease (passed to the pod as LEASE_NAMESPACE).
+  # Empty means the release namespace; the lease Role/RoleBinding is created there.
+  namespace: ""
+  # Name of the Lease (passed to the pod as LEASE_NAME).
+  leaseName: image-updater-operator-leader

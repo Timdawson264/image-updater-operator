@@ -31,6 +31,11 @@ spec:
             {{- toYaml .Values.securityContext | nindent 12 }}
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            - name: LEASE_NAMESPACE
+              value: {{ include "image-updater-operator.leaseNamespace" . | quote }}
+            - name: LEASE_NAME
+              value: {{ .Values.leaderElection.leaseName | quote }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
       {{- with .Values.nodeSelector }}

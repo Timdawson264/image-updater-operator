@@ -18,12 +18,14 @@ import threading
 import logging
 import signal
 import socket
+import argparse
 import os
 
 OP_NAME = "image-updater-operator"
 DEFAULT_PERIOD = int( 3600 )
-LOCK_NAMESPACE = "image-updater-operator" #TODO: get from ENV
-LOCK_NAME = "image-updater-operator-leader"
+DEFAULT_LOCK_NAMESPACE = "image-updater-operator"
+DEFAULT_LOCK_NAME = "image-updater-operator-leader"
+SA_NAMESPACE_FILE = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
 LOCK_REQUEST_TIMEOUT = 10 #seconds, so a hung API call cannot stall election or shutdown
 annotation_enable = 'image-updater.k8s.tdawson.co.nz/enable'
 annotations_wref = 'image-updater.k8s.tdawson.co.nz/watch-ref'
@@ -478,11 +480,32 @@ def on_signal( signum, frame ):
     logging.warning( f"Received {signal.Signals( signum ).name}, shutting down" )
     release_and_exit(0)
 
+#Namespace the pod runs in, from its service account token mount; None outside a cluster.
+def own_namespace():
+    try:
+        with open( SA_NAMESPACE_FILE ) as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+#CLI args win over env vars, which win over the defaults.
+def parse_args( argv=None ):
+    parser = argparse.ArgumentParser( prog=OP_NAME )
+    parser.add_argument( "--lease-namespace",
+        default=os.environ.get( "LEASE_NAMESPACE" ) or own_namespace() or DEFAULT_LOCK_NAMESPACE,
+        help="namespace of the leader-election Lease (env LEASE_NAMESPACE; default: the pod's own "
+             f"namespace, or {DEFAULT_LOCK_NAMESPACE} outside a cluster)" )
+    parser.add_argument( "--lease-name",
+        default=os.environ.get( "LEASE_NAME" ) or DEFAULT_LOCK_NAME,
+        help=f"name of the leader-election Lease (env LEASE_NAME; default {DEFAULT_LOCK_NAME})" )
+    return parser.parse_args( argv )
+
 def main():
-    #TODO: add some arg parseing 
+    #TODO: more args
     # --global = check all namespace
-    # --namespace = check only this namespace - also we should be running in this names - leader election...
+    # --namespace = check only this namespace (deployments to watch)
     # --in-cluster = use svc account and in cluster env config.
+    args = parse_args()
 
     global leader_lock
 
@@ -491,7 +514,8 @@ def main():
     # Leader election on a coordination.k8s.io Lease. The hostname (pod name) makes the holder readable
     # in `kubectl get lease`; the uuid keeps it unique across restarts of the same pod.
     candidate_id = f"{socket.gethostname()}_{uuid.uuid4()}"
-    leader_lock = LeaseLock(LOCK_NAME, LOCK_NAMESPACE, candidate_id)
+    leader_lock = LeaseLock(args.lease_name, args.lease_namespace, candidate_id)
+    logging.warning( f"Leader election on Lease {args.lease_namespace}/{args.lease_name} as {candidate_id}" )
 
     # Pod deletion sends SIGTERM (tini forwards it); hand the lease back instead of dying with it.
     signal.signal(signal.SIGTERM, on_signal)

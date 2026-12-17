@@ -27,6 +27,17 @@ is watched using the image from its container spec, and names that match no cont
 A container whose spec image is already pinned to an `@sha256:` digest cannot be filled in this way: give it an
 explicit entry in the map, or it is skipped.
 
+## Leader election
+Replicas elect a leader through a `coordination.k8s.io` Lease, which the leader hands back on shutdown.
+
+| CLI arg | env | default |
+|---|---|---|
+| `--lease-namespace` | `LEASE_NAMESPACE` | the pod's own namespace, or `image-updater-operator` outside a cluster |
+| `--lease-name` | `LEASE_NAME` | `image-updater-operator-leader` |
+
+CLI args win over env vars. The helm chart sets both env vars from `leaderElection.namespace` (empty = release
+namespace) and `leaderElection.leaseName`, and creates the lease Role/RoleBinding in that namespace.
+
 ### TODO:
 
 - Add helm chart to deploy, with service account + role bindings
