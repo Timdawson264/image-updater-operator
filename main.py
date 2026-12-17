@@ -27,6 +27,7 @@ DEFAULT_LOCK_NAMESPACE = "image-updater-operator"
 DEFAULT_LOCK_NAME = "image-updater-operator-leader"
 SA_NAMESPACE_FILE = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
 LOCK_REQUEST_TIMEOUT = 10 #seconds, so a hung API call cannot stall election or shutdown
+SKOPEO_TIMEOUT = 60 #seconds per registry lookup
 annotation_enable = 'image-updater.k8s.tdawson.co.nz/enable'
 annotations_wref = 'image-updater.k8s.tdawson.co.nz/watch-ref'
 annotations_status = 'image-updater.k8s.tdawson.co.nz/status'
@@ -181,16 +182,33 @@ def remove_from_sched( obj ):
         logging.debug( f"REMOVED Schedualed evt {evt.kwargs}" )
         scheduler.cancel(evt)
 
+#A watch ref that cannot be resolved (skopeo failed, timed out or gave no digest).
+class DigestError( Exception ):
+    pass
+
 #TODO: replace this with a request to the api
+#Times out so a hung registry cannot block the single scheduler thread, and turns skopeo's
+#failures into one DigestError carrying skopeo's own message.
 def get_ref_digest( image_str ):
-    popen = subprocess.Popen(
-          ( "/usr/bin/skopeo", "--override-os", "linux", "inspect", "--no-tags", "--no-creds", "docker://"+image_str ),
-          stdout=subprocess.PIPE
-        )
-    popen.wait()
-    output = json.loads( popen.stdout.read() )
-    
-    return (output["Digest"])    
+    try:
+        proc = subprocess.run(
+              ( "/usr/bin/skopeo", "--override-os", "linux", "inspect", "--no-tags", "--no-creds", "docker://"+image_str ),
+              capture_output=True, text=True, timeout=SKOPEO_TIMEOUT
+            )
+    except subprocess.TimeoutExpired:
+        raise DigestError( f"{image_str}: skopeo timed out after {SKOPEO_TIMEOUT}s" )
+
+    if proc.returncode != 0:
+        lines = ( proc.stderr or "" ).strip().splitlines()
+        raise DigestError( f"{image_str}: skopeo exited {proc.returncode}: {lines[-1] if lines else 'no output'}" )
+
+    try:
+        digest = json.loads( proc.stdout )["Digest"]
+    except ( ValueError, KeyError, TypeError ):
+        raise DigestError( f"{image_str}: skopeo output has no Digest" )
+    if not isinstance( digest, str ) or not digest.startswith( "sha256:" ):
+        raise DigestError( f"{image_str}: unexpected digest {digest!r}" )
+    return digest
 
 
 
@@ -259,8 +277,12 @@ def check_image_update( client, deploy ):
         if cont not in current_images:
             logging.warning( f"{deploy_ns}/{deploy_name}: watch-ref names container {cont} which does not exist, skipping" )
             continue
-        #check the current digest for the watch ref
-        digest = get_ref_digest( watch_img )
+        #check the current digest for the watch ref; one unresolvable ref must not hold back the other containers
+        try:
+            digest = get_ref_digest( watch_img )
+        except DigestError as e:
+            logging.error( f"{deploy_ns}/{deploy_name}: container {cont}: cannot resolve watch ref: {e}" )
+            continue
         cur_img = current_images[cont]
         new_img = watch_img.split(":")[0] + "@" + digest
         if new_img != cur_img:
